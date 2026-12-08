@@ -1,137 +1,125 @@
+"""STHD model: per-spot cell type probabilities P[a,t] = softmax(W[a,t]),
+trained with ADAM to minimize  -LL + beta * CE.
+
+Example:
+    X, Y, Z, F, Acsr_row, Acsr_col = model.prepare_constants(sthd_data)
+    weights = model.prepare_training_weights(X, Y, Z)
+    metrics = model.train(50, 1, 0.1, (X, Y, Z, F, Acsr_row, Acsr_col), weights)
+    P = weights[2]
+
+Same math as the original implementation, restructured:
+  * F is a sparse matmul (no dense spot x gene matrix, no X*Z*Y loop).
+  * the gradients are O(X * neighbors * Z) instead of O(X * neighbors * Z^2):
+    the inner sum over cell types does not depend on the outer cell type.
+  * one fused parallel pass per iteration; log P comes from a log-softmax,
+    so it cannot overflow / hit log(0).
+Changes to the model (all off = the paper model; see train.train for defaults):
+  * ambient: each spot is (1-ambient) its cell type + ambient the patch-wide
+    profile. Absorbs lateral diffusion / background reads.
+  * gene_factor + platform_factor(): per-gene platform correction of the
+    scRNA-seq reference, re-estimated from the data.
+  * entropy > 0 adds entropy * H(P) to the objective (fewer, more reliable calls).
+  * prepare_training_weights(..., F=F) warm-starts W at that posterior.
+"""
+
 import numpy as np
+import scipy.sparse as sp
 import squidpy as sq
 from numba import njit, prange
 
-"""library to train STHD model. Example codes:
-import pandas as pd
-import matplotlib.pyplot as plt
-import squidpy as sq
-import sys
-sys.path.append('../STHD')
-import model
-import refscrna
-import sthdio
 
-# load data
-file_path = '../testdata/crop10'
-sthd_data = sthdio.STHD(
-            spatial_path = f'{file_path}/adata.h5ad',
-            counts_data = None, 
-            full_res_img = f'{file_path}/fullresimg.npy', 
-            full_res_img_coor = f'{file_path}/coor.json', 
-            load_type = 'crop'
-        )
-print('Number of spots: ', sthd_data.adata.shape[0])
-refile = '../testdata/crc_average_expr_genenorm_lambda_98ct_4618gs.txt'
-genemeanpd_filtered = refscrna.load_scrna_ref(refile)
-sthd_data.match_refscrna(genemeanpd_filtered, cutgene=True)
-
-# prepare_constants and training weights
-X, Y, Z, F, Acsr_row, Acsr_col = model.prepare_constants(sthd_data)
-W, eW, P, Phi, ll_wat, ce_wat, m, v = model.prepare_training_weights(X,Y,Z)
-
-# train
-metrics = model.train(
-    n_iter = 20, 
-    step_size = 1, # learnin rate
-    beta = 0.1,  # weight of CE w.r.t log-likelihood
-    constants = (X, Y, Z, F, Acsr_row, Acsr_col), 
-    weights = (W, eW, P, Phi, ll_wat, ce_wat, m, v)
-)
-
-# visualize results
-color_list1 = ['STHD_pred_ct', 'p_ct_cP2 (Plasma IgG)', 'p_ct_cP3 (Plasma IgG prolif)']
-color_list2 = ['p_ct_Tumor cE05 (Enterocyte 2)', 'p_ct_cS04 (Endo)', 'p_ct_Tumor cE11 (Enteroendocrine)']
-model.analysis(sthd_data, P, genemeanpd_filtered, color_list1, color_list2, mapcut = 0.8)
-"""
+def _counts(sthd_data):
+    N = sp.csr_matrix(sthd_data.adata.X)  # [X,Y] (a,g) reads per spot per gene
+    n = np.asarray(N.sum(axis=1)).ravel().astype("float64")
+    ng = np.asarray(N.sum(axis=0)).ravel().astype("float64") + 1e-3  # gene totals
+    return N, n, n + 0.1, ng  # D = n + 0.1: spot depth, 0.1 to prevent explod
 
 
-@njit(parallel=True, fastmath=True)
-def fill_F(X, Y, Z, N, Lambda, D, F):
-    for a in prange(X):
-        for t in range(Z):
-            for g in range(Y):
-                tmp = D[a] * Lambda[t, g]
-                F[a, t] = F[a, t] + (N[a, g] * np.log(tmp) - tmp)
+def _profiles(sthd_data, ambient, gene_factor, ng):
+    """[Z,Y] expected gene fractions per cell type.
+
+    ambient=0 and gene_factor=None: the reference as is (paper model).
+    gene_factor: per-gene platform factor (reference is scRNA-seq, data is not).
+    ambient: every spot is (1-ambient) its cell type + ambient the patch-wide
+    profile, which absorbs lateral diffusion / background reads.
+    """
+    prof = np.asarray(sthd_data.lambda_cell_type_by_gene_matrix, dtype="float64")
+    if ambient == 0 and gene_factor is None:
+        return prof
+    if gene_factor is not None:
+        prof = prof * gene_factor
+    prof = prof / prof.sum(axis=1, keepdims=True)
+    return (1 - ambient) * prof + ambient * ng / ng.sum()
 
 
-def prepare_constants(sthd_data):
-    X = sthd_data.adata.obs.shape[0]  # n of spot
-    Y = sthd_data.adata.shape[1]  # n of gene (filtered )
+def loglik(sthd_data, ambient=0.0, gene_factor=None):
+    """F[a,t] = sum_g N[a,g] * log(D[a] * prof[t,g]) - D[a] * prof[t,g]"""
+    N, n, D, ng = _counts(sthd_data)
+    prof = _profiles(sthd_data, ambient, gene_factor, ng)
+    F = N @ np.log(prof).T
+    F += (n * np.log(D))[:, None]
+    F -= np.outer(D, prof.sum(axis=1))
+    return np.ascontiguousarray(F, dtype="float32")
+
+
+def platform_factor(sthd_data, P, ambient=0.0, gene_factor=None):
+    """Re-estimate the per-gene platform factor given cell type probabilities P:
+    observed gene total / gene total expected from P and the current profiles.
+    """
+    N, n, D, ng = _counts(sthd_data)
+    prof = _profiles(sthd_data, ambient, gene_factor, ng)
+    expected = (D[:, None] * P).sum(axis=0) @ prof + 1e-3
+    old = 1.0 if gene_factor is None else gene_factor
+    return np.clip(old * ng / expected, 1e-3, 1e3)
+
+
+def prepare_constants(sthd_data, ambient=0.0, gene_factor=None):
+    adata = sthd_data.adata
+    X, Y = adata.shape  # n of spot, n of gene (filtered)
     Z = sthd_data.lambda_cell_type_by_gene_matrix.shape[0]  # n of cell type
+    F = loglik(sthd_data, ambient, gene_factor)
 
-    # get raw data
-    N = sthd_data.adata.to_df().values  # [X,Y] (a,g) number of total reads in each spot
-    Lambda = sthd_data.lambda_cell_type_by_gene_matrix.astype(
-        "float32"
-    )  # [Z,Y] (t,g) gene's relative expression in each cell type.
-    D = (
-        np.squeeze(np.asarray(sthd_data.adata.X.sum(axis=1))) + 0.1
-    )  # [X] (a) spot depth. adding 0.1 to prevent explod
-
-    # get neighbor adjacency matrix
+    # get neighbor adjacency matrix (must be symmetric)
     sq.gr.spatial_neighbors(
-        sthd_data.adata, spatial_key="spatial", coord_type="grid", n_neighs=4, n_rings=2
+        adata, spatial_key="spatial", coord_type="grid", n_neighs=4, n_rings=2
     )
-    A_csr = sthd_data.adata.obsp["spatial_connectivities"]  # [X, X]
-    print("Currently we only support symmetric adjacency matrix of neighbors")
-    Acsr_row = A_csr.indptr
-    Acsr_col = A_csr.indices
-
-    F = np.zeros([X, Z], dtype="float32")
-    fill_F(X, Y, Z, N, Lambda, D, F)
-    return X, Y, Z, F, Acsr_row, Acsr_col
+    A_csr = adata.obsp["spatial_connectivities"]  # [X, X]
+    return X, Y, Z, F, A_csr.indptr, A_csr.indices
 
 
-def prepare_training_weights(X, Y, Z):
-    # prepare training parameters
-    W = np.ones([X, Z]).astype("float32")  # initialization
-    # prepare derived parameters
-    eW = np.zeros([X, Z], dtype="float32")
+def prepare_training_weights(X, Y, Z, F=None):
+    """F=None: uniform init (original). F given: warm start at softmax(F)."""
+    if F is None:
+        W = np.ones([X, Z], dtype="float32")
+    else:
+        W = (F - F.max(axis=1, keepdims=True)).astype("float32")
+    logP = np.zeros([X, Z], dtype="float32")  # was eW
     P = np.zeros([X, Z], dtype="float32")
-    Phi = np.zeros([X], dtype="float32")
-    # prepare deriatives
-    ll_wat = np.zeros([X, Z], dtype="float32")
-    ce_wat = np.zeros([X, Z], dtype="float32")
-    # additional variables for adam
     m = np.zeros([X, Z], dtype="float32")
     v = np.zeros([X, Z], dtype="float32")
-    return W, eW, P, Phi, ll_wat, ce_wat, m, v
+    unused = np.zeros(0, dtype="float32")  # was Phi, ll_wat, ce_wat; kept for API
+    return W, logP, P, unused, unused, unused, m, v
 
 
 def early_stop_criteria(metrics, beta, n=5, threshold=0.01):
     if len(metrics) < n:
         return False
+    metrics_check = metrics[-n:]
+    ll = [i[0] for i in metrics_check]
+    ll_ratio = (max(ll) - min(ll)) / np.abs(ll[-1])
+    if beta == 0:
+        ce_ratio = 0  # in this case we won't check ce for early stopping
     else:
-        metrics_check = metrics[-n:]
-        ll = [i[0] for i in metrics_check]
-        ll_range = max(ll) - min(ll)
-        ll_ratio = ll_range / np.abs(ll[-1])
-        if beta == 0:
-            # in this case we won't check ce for early stopping
-            ce_ratio = 0
-        else:
-            ce = [i[1] for i in metrics_check]
-            ce_range = max(ce) - min(ce)
-            ce_ratio = ce_range / np.abs(ce[-1])
-        if (ll_ratio < threshold) and (ce_ratio < threshold):
-            return True
-        else:
-            return False
+        ce = [i[1] for i in metrics_check]
+        ce_ratio = (max(ce) - min(ce)) / np.abs(ce[-1])
+    return (ll_ratio < threshold) and (ce_ratio < threshold)
 
 
 def early_stop_criteria_2(metrics, beta, n=10, threshold=0.01):
     if len(metrics) < n:
         return False
-    else:
-        metrics_check = metrics[-n:]
-        loss = [-i[0] + beta * i[1] for i in metrics_check]
-        loss_range = max(loss) - min(loss)
-        loss_ratio = loss_range / np.abs(loss[-1])
-        if loss_ratio < threshold:
-            return True
-        else:
-            return False
+    loss = [-i[0] + beta * i[1] for i in metrics[-n:]]
+    return (max(loss) - min(loss)) / np.abs(loss[-1]) < threshold
 
 
 def train(
@@ -143,164 +131,154 @@ def train(
     early_stop=False,
     beta1=0.9,
     beta2=0.999,
-    epsilon=1e-8,
+    epsilon=None,
+    entropy=0.0,
+    verbose=True,
+    device="cpu",
 ):
+    """device="cpu": numba threads. device="cuda": same update in torch on GPU.
+
+    epsilon: Adam epsilon. The gradient is divided by the number of spots X, so a
+    fixed epsilon damps large patches more than small ones. None (default) uses
+    0.02 / X, the same damping at every patch size. The paper used 1e-8.
+    """
+    if epsilon is None:
+        epsilon = 0.02 / constants[0]
+    if device != "cpu":
+        return _train_torch(
+            n_iter, step_size, beta, constants, weights, early_stop,
+            beta1, beta2, epsilon, entropy, verbose, device,
+        )  # fmt: skip
     X, Y, Z, F, Acsr_row, Acsr_col = constants
-    W, eW, P, Phi, ll_wat, ce_wat, m, v = weights
+    W, logP, P, _, _, _, m, v = weights
 
     metrics = []
     for i in range(n_iter):
-        update_eW(eW, W, X, Y, Z)
-        update_Phi(Phi, eW, X, Y, Z)
-        update_P(P, eW, Phi, X, Y, Z)
-        update_ll_wat(ll_wat, P, F, X, Y, Z)
-        update_ce_wat(ce_wat, P, Acsr_row, Acsr_col, X, Y, Z)
-        update_m_v(m, v, beta1, beta2, beta, ll_wat, ce_wat, X, Y, Z)
-        update_W_adam(W, m, v, beta1, beta2, i + 1, step_size, epsilon, X, Y, Z)
-        ll = calculate_ll(P, F, X, Y, Z)
-        ce = calculate_ce(P, Acsr_row, Acsr_col, X, Y, Z)
+        _softmax(W, P, logP)
+        ll, ce = _adam_step(
+            W, P, logP, F, Acsr_row, Acsr_col, m, v, beta, entropy,
+            beta1, beta2, 1 - beta1 ** (i + 1), 1 - beta2 ** (i + 1),
+            step_size, epsilon,
+        )  # fmt: skip
         metrics.append((ll, ce))
-        print(i, -ll + beta * ce, ll, ce)
-
+        if verbose:
+            print(i, -ll + beta * ce, ll, ce)
         if early_stop and early_stop_criteria_2(metrics, beta):
-            return metrics
-
+            break
     return metrics
 
 
-# ----------------------- update trainable parameters -------------------
+def _train_torch(
+    n_iter, step_size, beta, constants, weights, early_stop,
+    beta1, beta2, epsilon, entropy, verbose, device,
+):  # fmt: skip
+    """Same step as _softmax + _adam_step, on a torch device.
+
+    Writes the result back into the numpy W and P in `weights`.
+    ponytail: needs ~8 float32 [X, Z] arrays on the GPU (3 GB per million spots
+    at Z=98); patchify if the sample does not fit.
+    """
+    import torch
+
+    X, Y, Z, F, Acsr_row, Acsr_col = constants
+    W_np, P_np = weights[0], weights[2]
+    F = torch.as_tensor(F, device=device)
+    W = torch.as_tensor(W_np, device=device)
+    row = torch.as_tensor(np.asarray(Acsr_row), dtype=torch.int64, device=device)
+    col = torch.as_tensor(np.asarray(Acsr_col), dtype=torch.int64, device=device)
+    A = torch.sparse_csr_tensor(
+        row, col, torch.ones(len(col), device=device), size=(X, X)
+    )
+    nn = (row[1:] - row[:-1]).to(W.dtype)[:, None]
+    m = torch.zeros_like(W)
+    v = torch.zeros_like(W)
+
+    metrics = []
+    for i in range(n_iter):
+        logP = torch.log_softmax(W, dim=1)
+        P = logP.exp()
+        L = A @ logP  # sum over neighbors of log P
+        S = A @ P  # sum over neighbors of P
+        pf = (P * F).sum(1, keepdim=True)
+        ph = (P * logP).sum(1, keepdim=True)
+        pl = (P * L).sum(1, keepdim=True)
+        ll_wat = P * (F - entropy * logP - (pf - entropy * ph))
+        ce_wat = -P * (L - pl) - (S - nn * P)
+        g = (-ll_wat + beta * ce_wat) / X
+        m.mul_(beta1).add_(g, alpha=1 - beta1)
+        v.mul_(beta2).addcmul_(g, g, value=1 - beta2)
+        c1, c2 = 1 - beta1 ** (i + 1), 1 - beta2 ** (i + 1)
+        W -= step_size * (m / c1) / ((v / c2).sqrt() + epsilon)
+        ll, ce = pf.mean().item(), -pl.mean().item()
+        metrics.append((ll, ce))
+        if verbose:
+            print(i, -ll + beta * ce, ll, ce)
+        if early_stop and early_stop_criteria_2(metrics, beta):
+            break
+    W_np[:] = W.cpu().numpy()
+    P_np[:] = P.cpu().numpy()
+    return metrics
+
+
 @njit(parallel=True, fastmath=True)
-def update_eW(eW, W, X, Y, Z):
-    # inplace update eW using W
+def _softmax(W, P, logP):
+    X, Z = W.shape
     for a in prange(X):
+        mx = W[a, 0]
+        for t in range(1, Z):
+            mx = max(mx, W[a, t])
+        s = 0.0
         for t in range(Z):
-            eW[a, t] = np.exp(W[a, t])
+            e = np.exp(W[a, t] - mx)
+            P[a, t] = e
+            s += e
+        ls = mx + np.log(s)
+        for t in range(Z):
+            P[a, t] /= s
+            logP[a, t] = W[a, t] - ls
 
 
 @njit(parallel=True, fastmath=True)
-def update_Phi(Phi, eW, X, Y, Z):
-    # inplace update Phi using eW
+def _adam_step(
+    W, P, logP, F, Acsr_row, Acsr_col, m, v, beta, entropy,
+    beta1, beta2, c1, c2, alpha, epsilon,
+):  # fmt: skip
+    """One ADAM step on W from the gradient at (P, logP). Returns (ll, ce) at P.
+
+    Relies on the adjacency being symmetric: neighbors of a are also the spots
+    that have a as neighbor.
+    """
+    X, Z = W.shape
+    ll = 0.0
+    ce = 0.0
     for a in prange(X):
-        Phi[a] = 0
-        for t in range(Z):
-            Phi[a] = Phi[a] + eW[a, t]
-
-
-@njit(parallel=True, fastmath=True)
-def update_P(P, eW, Phi, X, Y, Z):
-    # inplace update P using eW, Phi
-    for a in prange(X):
-        for t in range(Z):
-            P[a, t] = eW[a, t] / Phi[a]
-
-
-# ----------------------- calculate losses -------------------
-@njit
-def csr_obtain_column_index_for_row(row, column, i):
-    # get row i's non-zero items' column index
-    row_start = row[i]
-    row_end = row[i + 1]
-    column_indices = column[row_start:row_end]
-    return column_indices
-
-
-@njit
-def csr_obtain_value_by_i_j(row, column, value, i, j):
-    # get row i's non-zero items' column index
-    row_start = row[i]
-    row_end = row[i + 1]
-    column_indices = column[row_start:row_end]
-    row_values = value[row_start:row_end]
-    if j in set(column_indices):
-        for k, cid in enumerate(column_indices):
-            if cid == j:
-                v = row_values[k]
-                break
-    else:
-        v = 0
-    return v
-
-
-@njit
-def calculate_ce(P, Acsr_row, Acsr_col, X, Y, Z):
-    # ! DO NOT use numba parallel in this function!!
-    res = 0
-    for a in range(X):
-        neighbors = csr_obtain_column_index_for_row(Acsr_row, Acsr_col, a)
-        for t in range(Z):
-            cur = 0
-            for a_star in neighbors:
-                cur = cur + np.log(P[a_star, t])
-            res = res - P[a, t] * cur
-    res = res / X
-    return res
-
-
-@njit(parallel=True, fastmath=True)
-def calculate_ll(P, F, X, Y, Z):
-    res = 0
-    for a in prange(X):
-        for t in range(Z):
-            res = res + P[a, t] * F[a, t]
-    res = res / X
-    return res
-
-
-# ----------------------- calculate gradients -------------------
-@njit(parallel=True, fastmath=True)
-def update_ll_wat(ll_wat, P, F, X, Y, Z):
-    for a_tilda in prange(X):
-        for t_tilda in range(Z):
-            cur = 0
+        L = np.zeros(Z, dtype=np.float32)  # sum over neighbors of log P
+        S = np.zeros(Z, dtype=np.float32)  # sum over neighbors of P
+        start, end = Acsr_row[a], Acsr_row[a + 1]
+        for k in range(start, end):
+            j = Acsr_col[k]
             for t in range(Z):
-                cur = cur + P[a_tilda, t] * P[a_tilda, t_tilda] * F[a_tilda, t]
-            ll_wat[a_tilda, t_tilda] = (
-                -1 * cur + P[a_tilda, t_tilda] * F[a_tilda, t_tilda]
-            )
-            ll_wat[a_tilda, t_tilda] = ll_wat[a_tilda, t_tilda] / X
+                L[t] += logP[j, t]
+                S[t] += P[j, t]
+        nn = end - start
 
-
-@njit(parallel=True, fastmath=True)
-def update_ce_wat(ce_wat, P, Acsr_row, Acsr_col, X, Y, Z):
-    for a_tilda in prange(X):
-        neighbors = csr_obtain_column_index_for_row(Acsr_row, Acsr_col, a_tilda)
-        # Since Acsr is symetric, neighbors of a_tilda is also the spots whose neighbor contains a_tilda
-        for t_tilda in range(Z):
-            comp1 = 0  # neighbors of a_tilda
-            comp2 = 0  # a_tilda is other's neighbo
-            for a_star in neighbors:
-                cur1 = 0
-                for t in range(Z):
-                    cur1 = cur1 + P[a_tilda, t] * np.log(P[a_star, t])
-                comp1 = comp1 + np.log(P[a_star, t_tilda]) - cur1
-                comp2 = comp2 + P[a_star, t_tilda] - P[a_tilda, t_tilda]
-            ce_wat[a_tilda, t_tilda] = (-P[a_tilda, t_tilda] * comp1 - comp2) / X
-
-
-# ----------------------- (DEPRECATED! USE ADAM!) Optimizer: gradient descent -------------------
-@njit(parallel=True, fastmath=True)
-def update_W_gd(W, ll_wat, ce_wat, alpha, beta, X, Y, Z):
-    for a in prange(X):
+        pf = 0.0  # sum_t P * F
+        ph = 0.0  # sum_t P * log P
+        pl = 0.0  # sum_t P * L
         for t in range(Z):
-            W[a, t] = W[a, t] - alpha * (-ll_wat[a, t] + beta * ce_wat[a, t])
+            pf += P[a, t] * F[a, t]
+            ph += P[a, t] * logP[a, t]
+            pl += P[a, t] * L[t]
+        ll += pf
+        ce -= pl
+        fbar = pf - entropy * ph
 
-
-# ----------------------- Optimizer: ADAM -------------------
-# following implementation in https://pytorch.org/docs/stable/generated/torch.optim.Adam.html
-# paper: https://arxiv.org/pdf/1412.6980.pdf
-@njit(parallel=True, fastmath=True)
-def update_m_v(m, v, beta1, beta2, beta, ll_wat, ce_wat, X, Y, Z):
-    for a in prange(X):
         for t in range(Z):
-            cur_gredient = -ll_wat[a, t] + beta * ce_wat[a, t]
-            m[a, t] = m[a, t] * beta1 + (1 - beta1) * cur_gredient
-            v[a, t] = v[a, t] * beta2 + (1 - beta2) * cur_gredient**2
-
-
-@njit(parallel=True, fastmath=True)
-def update_W_adam(W, m, v, beta1, beta2, i, alpha, epsilon, X, Y, Z):
-    for a in prange(X):
-        for t in range(Z):
-            m_correct = m[a, t] / (1 - beta1**i)
-            v_correct = v[a, t] / (1 - beta2**i)
-            W[a, t] = W[a, t] - alpha * m_correct / (v_correct**0.5 + epsilon)
+            p = P[a, t]
+            ll_wat = p * (F[a, t] - entropy * logP[a, t] - fbar)
+            ce_wat = -p * (L[t] - pl) - (S[t] - nn * p)
+            g = (-ll_wat + beta * ce_wat) / X
+            m[a, t] = m[a, t] * beta1 + (1 - beta1) * g
+            v[a, t] = v[a, t] * beta2 + (1 - beta2) * g * g
+            W[a, t] -= alpha * (m[a, t] / c1) / ((v[a, t] / c2) ** 0.5 + epsilon)
+    return ll / X, ce / X

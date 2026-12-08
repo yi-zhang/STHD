@@ -35,74 +35,34 @@ python3 patchify.py \
 import argparse
 import os
 import pathlib
-from collections import defaultdict
 
-import numpy as np
 import pandas as pd
 from tqdm import tqdm
 from STHD import sthdio, train
 
 
-def _load_into_dict(res_dict, file, columns):
-    data = train.load_pdata(file)
-    indices = data.index.tolist()
-    cur_columns = data.columns.tolist()
-    if columns != cur_columns:
+def _combine_patch(patch_dir):
+    """Combine per-patch predictions; barcodes in several (overlapping) patches get
+    the mean probability over the patches where they were not filtered (p = -1).
+    """
+    files = [os.path.join(patch_dir, f) for f in os.listdir(patch_dir)]
+    print("[log] Loading patches")
+    frames = [train.load_pdata(f) for f in tqdm(files)]
+    columns = frames[0].columns.tolist()
+    if any(f.columns.tolist() != columns for f in frames):
         raise ValueError("Patches have mismatched column names")
     if columns[:3] != ["x", "y", "STHD_pred_ct"]:
         raise ValueError("Patch column orders are not correct")
-    values = data.values
-
-    for i, barcode in enumerate(indices):
-        res_dict[barcode].append(values[i])
-
-
-def _process_barcode(res_dict, columns):
-    """Implement the following logic:
-
-    The input res_dict already groups data by barcode. For each barcode, it may contain one or more records.
-    In this process, we will recalculate each barcode's probability predictions:
-        1. IF this barcode only has one row: directly use that row's original p predictions
-        2. IF all rows are filtered -> directly use arbitrary row's original p predictions
-        3. IF not all rows are filtered:
-           1. ignore filtered rows
-           2. for remaining rows, average probabilities
-    """
-    id_STHD_pred_ct = columns.index("STHD_pred_ct")
-
-    for barcode in tqdm(res_dict):
-        data = np.array(res_dict[barcode])
-        data = np.delete(data, id_STHD_pred_ct, axis=1)
-        data_non_filtered = data[data[:, -1] != -1]
-
-        if len(data) == 1:
-            res_dict[barcode] = data[0]
-        elif len(data_non_filtered) == 0:
-            res_dict[barcode] = data[0]
-        else:
-            res_dict[barcode] = data_non_filtered.mean(axis=0)
-
-
-def _combine_patch(patch_dir):
-    files = [os.path.join(patch_dir, f) for f in os.listdir(patch_dir)]
-    res_dict = defaultdict(list)
-    columns = train.load_pdata(files[0]).columns.tolist()
-
-    print("[log] Loading patches")
-    for file in tqdm(files):
-        _load_into_dict(res_dict, file, columns)
+    data = pd.concat(frames).drop(columns="STHD_pred_ct")
+    del frames
 
     print("[log] Process probabilities in each barcodes")
-    _process_barcode(res_dict, columns)
-
-    print("[log] Reshape data into pandas dataframe")
-    columns_remove_prediction = columns.copy()
-    columns_remove_prediction.remove("STHD_pred_ct")
-    pdata = pd.DataFrame.from_dict(
-        res_dict, orient="index", columns=columns_remove_prediction
-    )
-
-    return pdata
+    dup = data.index.duplicated(keep=False)
+    multi = data[dup]
+    filtered = multi.iloc[:, -1] == -1
+    all_filtered = filtered.groupby(level=0).transform("all")
+    multi = multi[~filtered | all_filtered].groupby(level=0, sort=False).mean()
+    return pd.concat([data[~dup], multi])
 
 
 def _patchify(x1, y1, x2, y2, w, h, dw=10, dh=10):
