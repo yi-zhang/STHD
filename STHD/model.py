@@ -24,8 +24,9 @@ Changes to the model (all off = the paper model; see train.train for defaults):
 
 import numpy as np
 import scipy.sparse as sp
-import squidpy as sq
 from numba import njit, prange
+
+from STHD.qcmask import grid_neighbors
 
 
 def _counts(sthd_data):
@@ -80,10 +81,7 @@ def prepare_constants(sthd_data, ambient=0.0, gene_factor=None):
     F = loglik(sthd_data, ambient, gene_factor)
 
     # get neighbor adjacency matrix (must be symmetric)
-    sq.gr.spatial_neighbors(
-        adata, spatial_key="spatial", coord_type="grid", n_neighs=4, n_rings=2
-    )
-    A_csr = adata.obsp["spatial_connectivities"]  # [X, X]
+    A_csr = grid_neighbors(adata, n_rings=2)  # [X, X], 4-connected grid, 2 rings
     return X, Y, Z, F, A_csr.indptr, A_csr.indices
 
 

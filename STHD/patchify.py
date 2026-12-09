@@ -33,6 +33,7 @@ python3 patchify.py \
 """
 
 import argparse
+import multiprocessing
 import os
 import pathlib
 
@@ -88,27 +89,27 @@ def patchify(sthd_data, save_path, x1, y1, x2, y2, dx, dy, scale_factor):
     pathlib.Path(allregion_path).mkdir(parents=True, exist_ok=True)
     pathlib.Path(patch_path).mkdir(parents=True, exist_ok=True)
 
-    all_region = sthd_data.crop(
-        x1,
-        x2,
-        y1,
-        y2,
-        scale_factor,
-    )
-    all_region.save(allregion_path)
-
     patches = _patchify(x1, y1, x2, y2, dx, dy)
     # cautious! The patch must contains sequensing data, otherwise it will return error.
-    for patch in patches:
-        x1_patch, y1_patch, x2_patch, y2_patch = patch
-        crop_data = sthd_data.crop(
-            x1_patch,
-            x2_patch,
-            y1_patch,
-            y2_patch,
-            scale_factor,
-        )
-        crop_data.save(f"{patch_path}/{x1_patch}_{y1_patch}")
+    jobs = [(allregion_path, x1, x2, y1, y2, scale_factor)] + [
+        (f"{patch_path}/{px1}_{py1}", px1, px2, py1, py2, scale_factor)
+        for px1, py1, px2, py2 in patches
+    ]
+    global _FULL
+    _FULL = sthd_data
+    if "fork" in multiprocessing.get_all_start_methods():
+        # crop + gzip-save is single threaded: one forked worker per patch
+        ncpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 1
+        with multiprocessing.get_context("fork").Pool(min(len(jobs), ncpu)) as pool:
+            pool.map(_crop_save, jobs, chunksize=1)
+    else:
+        for job in jobs:
+            _crop_save(job)
+
+
+def _crop_save(job):
+    path, x1, x2, y1, y2, scale_factor = job
+    _FULL.crop(x1, x2, y1, y2, scale_factor).save(path)
 
 
 def merge(save_path, refile):

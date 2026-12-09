@@ -3,6 +3,49 @@ import matplotlib.pyplot as plt
 import numpy as np
 import squidpy as sq
 from numba import njit
+from scipy import sparse
+
+
+def grid_neighbors(adata, n_rings):
+    """Ring distance (1..n_rings) between spots, 4-connected array grid, as CSR.
+
+    Same matrix as squidpy's spatial_neighbors(coord_type="grid", n_neighs=4,
+    n_rings=n_rings) "spatial_distances" (ring k = k steps through existing spots),
+    built from array_row/array_col instead of a kNN search; ~50x faster on a patch.
+    """
+    obs = adata.obs
+    if "array_row" not in obs or "array_col" not in obs:  # not a Visium grid
+        sq.gr.spatial_neighbors(
+            adata, spatial_key="spatial", coord_type="grid", n_neighs=4, n_rings=n_rings
+        )
+        return adata.obsp["spatial_distances"]
+    r = obs["array_row"].to_numpy().astype(np.int64)
+    c = obs["array_col"].to_numpy().astype(np.int64)
+    N = len(r)
+    width = c.max() - c.min() + 2  # +1 spare column: c +- 1 never wraps to another row
+    key = (r - r.min()) * width + (c - c.min())
+    order = np.argsort(key)
+    skey = key[order]
+    rows, cols = [np.arange(N)], [np.arange(N)]  # diagonal, removed at the end
+    for d in (1, -1, width, -width):
+        pos = np.minimum(np.searchsorted(skey, key + d), N - 1)
+        hit = skey[pos] == key + d
+        rows.append(np.nonzero(hit)[0])
+        cols.append(order[pos[hit]])
+    rows, cols = np.concatenate(rows), np.concatenate(cols)
+    adj = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(N, N))
+    res, walk = adj, adj
+    for ring in range(2, n_rings + 1):
+        walk = walk @ adj
+        walk.data[:] = 1.0
+        walk = walk - walk.multiply(res.astype(bool))  # keep spots not reached before
+        walk.eliminate_zeros()
+        walk.data[:] = ring
+        res = res + walk
+    res = res - sparse.identity(N, format="csr")
+    res.eliminate_zeros()
+    res.sort_indices()
+    return res
 
 
 def background_detector(
@@ -35,14 +78,17 @@ def background_detector(
     )  # [X] per spot counts. IMPORTANT: DO NOT use .to_df - slow
     # print(D_raw[:10])
     p_background = D_raw.copy()
-    sq.gr.spatial_neighbors(
-        adata,
-        spatial_key="spatial",
-        coord_type=coord_type,
-        n_neighs=n_neighs,
-        n_rings=n_rings,
-    )
-    A_csr = adata.obsp["spatial_distances"]  # [X, X]
+    if coord_type == "grid" and n_neighs == 4:
+        A_csr = grid_neighbors(adata, n_rings)  # [X, X]
+    else:
+        sq.gr.spatial_neighbors(
+            adata,
+            spatial_key="spatial",
+            coord_type=coord_type,
+            n_neighs=n_neighs,
+            n_rings=n_rings,
+        )
+        A_csr = adata.obsp["spatial_distances"]  # [X, X]
     Acsr_row = A_csr.indptr
     Acsr_col = A_csr.indices
     Acsr_val = A_csr.data

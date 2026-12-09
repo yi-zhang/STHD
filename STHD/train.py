@@ -155,7 +155,21 @@ def save_prediction_pdata(sthdata, file_path=None, prefix=""):
 
     if file_path is not None:
         pdata_path = os.path.join(file_path, prefix + "_pdata.tsv")
-        pdata.to_csv(pdata_path, sep="\t")
+        try:  # same table as pandas.to_csv, written several times faster
+            import pyarrow as pa
+            import pyarrow.csv as pc
+
+            table = pa.Table.from_pandas(
+                pdata.rename_axis("").reset_index(), preserve_index=False
+            )
+            opts = pc.WriteOptions(
+                include_header=False, delimiter="\t", quoting_style="none"
+            )
+            with open(pdata_path, "wb") as f:  # pyarrow would quote the header
+                f.write(("\t".join(table.column_names) + "\n").encode())
+                pc.write_csv(table, f, opts)
+        except ImportError:
+            pdata.to_csv(pdata_path, sep="\t")
         print(f"[Log] prediction saved to {pdata_path}")
     return pdata
 
@@ -177,7 +191,11 @@ def load_data(file_path):
 
 def load_pdata(file_path, prefix=""):
     pdata_path = os.path.join(file_path, prefix + "_pdata.tsv")
-    pdata = pd.read_table(pdata_path, index_col=0)
+    try:  # multi-threaded reader
+        pdata = pd.read_table(pdata_path, index_col=0, engine="pyarrow")
+        pdata = pdata.rename_axis(None)
+    except ImportError:
+        pdata = pd.read_table(pdata_path, index_col=0)
     return pdata
 
 
