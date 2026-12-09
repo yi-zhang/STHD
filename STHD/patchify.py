@@ -33,76 +33,37 @@ python3 patchify.py \
 """
 
 import argparse
+import multiprocessing
 import os
 import pathlib
-from collections import defaultdict
 
-import numpy as np
 import pandas as pd
 from tqdm import tqdm
 from STHD import sthdio, train
 
 
-def _load_into_dict(res_dict, file, columns):
-    data = train.load_pdata(file)
-    indices = data.index.tolist()
-    cur_columns = data.columns.tolist()
-    if columns != cur_columns:
+def _combine_patch(patch_dir):
+    """Combine per-patch predictions; barcodes in several (overlapping) patches get
+    the mean probability over the patches where they were not filtered (p = -1).
+    """
+    files = [os.path.join(patch_dir, f) for f in os.listdir(patch_dir)]
+    print("[log] Loading patches")
+    frames = [train.load_pdata(f) for f in tqdm(files)]
+    columns = frames[0].columns.tolist()
+    if any(f.columns.tolist() != columns for f in frames):
         raise ValueError("Patches have mismatched column names")
     if columns[:3] != ["x", "y", "STHD_pred_ct"]:
         raise ValueError("Patch column orders are not correct")
-    values = data.values
-
-    for i, barcode in enumerate(indices):
-        res_dict[barcode].append(values[i])
-
-
-def _process_barcode(res_dict, columns):
-    """Implement the following logic:
-
-    The input res_dict already groups data by barcode. For each barcode, it may contain one or more records.
-    In this process, we will recalculate each barcode's probability predictions:
-        1. IF this barcode only has one row: directly use that row's original p predictions
-        2. IF all rows are filtered -> directly use arbitrary row's original p predictions
-        3. IF not all rows are filtered:
-           1. ignore filtered rows
-           2. for remaining rows, average probabilities
-    """
-    id_STHD_pred_ct = columns.index("STHD_pred_ct")
-
-    for barcode in tqdm(res_dict):
-        data = np.array(res_dict[barcode])
-        data = np.delete(data, id_STHD_pred_ct, axis=1)
-        data_non_filtered = data[data[:, -1] != -1]
-
-        if len(data) == 1:
-            res_dict[barcode] = data[0]
-        elif len(data_non_filtered) == 0:
-            res_dict[barcode] = data[0]
-        else:
-            res_dict[barcode] = data_non_filtered.mean(axis=0)
-
-
-def _combine_patch(patch_dir):
-    files = [os.path.join(patch_dir, f) for f in os.listdir(patch_dir)]
-    res_dict = defaultdict(list)
-    columns = train.load_pdata(files[0]).columns.tolist()
-
-    print("[log] Loading patches")
-    for file in tqdm(files):
-        _load_into_dict(res_dict, file, columns)
+    data = pd.concat(frames).drop(columns="STHD_pred_ct")
+    del frames
 
     print("[log] Process probabilities in each barcodes")
-    _process_barcode(res_dict, columns)
-
-    print("[log] Reshape data into pandas dataframe")
-    columns_remove_prediction = columns.copy()
-    columns_remove_prediction.remove("STHD_pred_ct")
-    pdata = pd.DataFrame.from_dict(
-        res_dict, orient="index", columns=columns_remove_prediction
-    )
-
-    return pdata
+    dup = data.index.duplicated(keep=False)
+    multi = data[dup]
+    filtered = multi.iloc[:, -1] == -1
+    all_filtered = filtered.groupby(level=0).transform("all")
+    multi = multi[~filtered | all_filtered].groupby(level=0, sort=False).mean()
+    return pd.concat([data[~dup], multi])
 
 
 def _patchify(x1, y1, x2, y2, w, h, dw=10, dh=10):
@@ -128,27 +89,27 @@ def patchify(sthd_data, save_path, x1, y1, x2, y2, dx, dy, scale_factor):
     pathlib.Path(allregion_path).mkdir(parents=True, exist_ok=True)
     pathlib.Path(patch_path).mkdir(parents=True, exist_ok=True)
 
-    all_region = sthd_data.crop(
-        x1,
-        x2,
-        y1,
-        y2,
-        scale_factor,
-    )
-    all_region.save(allregion_path)
-
     patches = _patchify(x1, y1, x2, y2, dx, dy)
     # cautious! The patch must contains sequensing data, otherwise it will return error.
-    for patch in patches:
-        x1_patch, y1_patch, x2_patch, y2_patch = patch
-        crop_data = sthd_data.crop(
-            x1_patch,
-            x2_patch,
-            y1_patch,
-            y2_patch,
-            scale_factor,
-        )
-        crop_data.save(f"{patch_path}/{x1_patch}_{y1_patch}")
+    jobs = [(allregion_path, x1, x2, y1, y2, scale_factor)] + [
+        (f"{patch_path}/{px1}_{py1}", px1, px2, py1, py2, scale_factor)
+        for px1, py1, px2, py2 in patches
+    ]
+    global _FULL
+    _FULL = sthd_data
+    if "fork" in multiprocessing.get_all_start_methods():
+        # crop + gzip-save is single threaded: one forked worker per patch
+        ncpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 1
+        with multiprocessing.get_context("fork").Pool(min(len(jobs), ncpu)) as pool:
+            pool.map(_crop_save, jobs, chunksize=1)
+    else:
+        for job in jobs:
+            _crop_save(job)
+
+
+def _crop_save(job):
+    path, x1, x2, y1, y2, scale_factor = job
+    _FULL.crop(x1, x2, y1, y2, scale_factor).save(path)
 
 
 def merge(save_path, refile):

@@ -24,19 +24,51 @@ def sthdata_match_refgene(sthd_data, refile, ref_gene_filter=True, ref_renorm=Fa
     return (sthd_data, genemeanpd_filtered)
 
 
-def train(sthd_data, n_iter, step_size, beta, debug=False, early_stop=False):
+def train(
+    sthd_data,
+    n_iter=50,
+    step_size=1,
+    beta=0.1,
+    debug=False,
+    early_stop=False,
+    entropy=0.0,
+    device="cpu",
+    ambient=0.0,
+    platform_rounds=0,
+    epsilon=None,
+):
+    """Defaults are the paper model run for 50 iterations instead of 23, with the
+    optimizer damping (epsilon) scaled to the patch size; paper: epsilon=1e-8.
+
+    ambient / platform_rounds: optional, see model.py. Each platform round
+    re-estimates the per-gene factor from the current P, then retrains. Both help
+    in simulations (diffusion, gene capture bias) but on the real colon patch they
+    relabel proliferating tumor spots against the marker genes, so they are off.
+    """
     print("[Log] prepare_constants and training weights")
-    X, Y, Z, F, Acsr_row, Acsr_col = model.prepare_constants(sthd_data)
-    W, eW, P, Phi, ll_wat, ce_wat, m, v = model.prepare_training_weights(X, Y, Z)
-    print("[Log] Training...")
-    metrics = model.train(
-        n_iter=n_iter,
-        step_size=step_size,  # learnin rate
-        beta=beta,  # weight of CE w.r.t log-likelihood
-        constants=(X, Y, Z, F, Acsr_row, Acsr_col),
-        weights=(W, eW, P, Phi, ll_wat, ce_wat, m, v),
-        early_stop=early_stop,  # True will trigger early_stop criteria, False will run through all n_iter
-    )
+    constants = model.prepare_constants(sthd_data, ambient)
+    X, Y, Z = constants[:3]
+    gene_factor = None
+    for r in range(platform_rounds + 1):
+        if r:
+            F = model.loglik(sthd_data, ambient, gene_factor)
+            constants = (X, Y, Z, F, *constants[4:])
+        weights = model.prepare_training_weights(X, Y, Z)
+        print(f"[Log] Training... (round {r + 1} of {platform_rounds + 1})")
+        metrics = model.train(
+            n_iter=n_iter,
+            step_size=step_size,  # learnin rate
+            beta=beta,  # weight of CE w.r.t log-likelihood
+            constants=constants,
+            weights=weights,
+            early_stop=early_stop,  # True will trigger early_stop criteria, False will run through all n_iter
+            device=device,  # "cpu" (numba) or "cuda" (torch)
+            entropy=entropy,  # adds entropy H(P), see model.py. 0: paper objective
+            epsilon=epsilon,  # None: 0.02 / number of spots
+        )
+        P = weights[2]
+        if r < platform_rounds:
+            gene_factor = model.platform_factor(sthd_data, P, ambient, gene_factor)
     if debug:
         return P, metrics
     else:
@@ -123,7 +155,21 @@ def save_prediction_pdata(sthdata, file_path=None, prefix=""):
 
     if file_path is not None:
         pdata_path = os.path.join(file_path, prefix + "_pdata.tsv")
-        pdata.to_csv(pdata_path, sep="\t")
+        try:  # same table as pandas.to_csv, written several times faster
+            import pyarrow as pa
+            import pyarrow.csv as pc
+
+            table = pa.Table.from_pandas(
+                pdata.rename_axis("").reset_index(), preserve_index=False
+            )
+            opts = pc.WriteOptions(
+                include_header=False, delimiter="\t", quoting_style="none"
+            )
+            with open(pdata_path, "wb") as f:  # pyarrow would quote the header
+                f.write(("\t".join(table.column_names) + "\n").encode())
+                pc.write_csv(table, f, opts)
+        except ImportError:
+            pdata.to_csv(pdata_path, sep="\t")
         print(f"[Log] prediction saved to {pdata_path}")
     return pdata
 
@@ -145,7 +191,11 @@ def load_data(file_path):
 
 def load_pdata(file_path, prefix=""):
     pdata_path = os.path.join(file_path, prefix + "_pdata.tsv")
-    pdata = pd.read_table(pdata_path, index_col=0)
+    try:  # multi-threaded reader
+        pdata = pd.read_table(pdata_path, index_col=0, engine="pyarrow")
+        pdata = pdata.rename_axis(None)
+    except ImportError:
+        pdata = pd.read_table(pdata_path, index_col=0)
     return pdata
 
 
@@ -188,6 +238,16 @@ def load_data_with_pdata(file_path, pdata_prefix=""):
 
 def main(args):
     start = time()
+    train_args = dict(
+        n_iter=args.n_iter,
+        step_size=args.step_size,
+        beta=args.beta,
+        entropy=args.entropy,
+        device=args.device,
+        ambient=args.ambient,
+        platform_rounds=args.platform_rounds,
+        epsilon=args.epsilon,
+    )
     for patch_path in args.patch_list:
         print(f"[log] {time() - start:.2f}, start processing patch {patch_path}")
         if args.filtermask:
@@ -208,7 +268,7 @@ def main(args):
                 sthdata_filtered, args.refile, ref_renorm=args.ref_renorm
             )
             print("[Log]Training")
-            P_filtered = train(sthdata_filtered, args.n_iter, args.step_size, args.beta)
+            P_filtered = train(sthdata_filtered, **train_args)
             P = fill_p_filtered_to_p_full(
                 P_filtered, sthdata_filtered, genemeanpd_filtered, sthdata
             )
@@ -218,7 +278,7 @@ def main(args):
                 sthdata, args.refile, ref_renorm=args.ref_renorm
             )
             print("[Log]Training")
-            P = train(sthdata, args.n_iter, args.step_size, args.beta)
+            P = train(sthdata, **train_args)
 
         sthdata = predict(sthdata, P, genemeanpd_filtered, mapcut=args.mapcut)
         _ = save_prediction_pdata(sthdata, file_path=patch_path, prefix="")
@@ -229,9 +289,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--n_iter",
-        default=23,
+        default=50,
         type=int,
-        help="iteration to optimize LL and CE. recommended 23 (tuned for human colon cancer sample)0",
+        help="iteration to optimize LL and CE. default 50; the paper used 23",
     )
     parser.add_argument("--step_size", default=1, type=int)
     parser.add_argument(
@@ -239,6 +299,36 @@ if __name__ == "__main__":
         default=0.1,
         type=float,
         help="beta parameter for borrowing neighbor info. recommended 0.1",
+    )
+    parser.add_argument(
+        "--entropy",
+        default=0.0,
+        type=float,
+        help="weight of entropy term H(P). 0 = paper objective; 1 = fewer but more reliable calls",
+    )
+    parser.add_argument(
+        "--ambient",
+        default=0.0,
+        type=float,
+        help="optional: fraction of each spot's reads modeled as patch-wide background (diffusion), e.g. 0.1",
+    )
+    parser.add_argument(
+        "--platform_rounds",
+        default=0,
+        type=int,
+        help="optional: rounds of per-gene platform correction of the reference, e.g. 2",
+    )
+    parser.add_argument(
+        "--epsilon",
+        default=None,
+        type=float,
+        help="Adam epsilon. default: 0.02 / number of spots in the patch. paper: 1e-8",
+    )
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        type=str,
+        help="cpu (numba threads) or cuda (torch on GPU)",
     )
     parser.add_argument(
         "--mapcut",

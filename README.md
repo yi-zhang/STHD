@@ -101,6 +101,21 @@ python3 -m STHD.train --refile ./testdata/crc_average_expr_genenorm_lambda_98ct_
 --patch_list ./testdata/crop10large/patches/52979_9480 ./testdata/crop10large/patches/57479_9480 ./testdata/crop10large/patches/52979_7980 ./testdata/crop10large/patches/55979_7980 ./testdata/crop10large/patches/57479_7980 ./testdata/crop10large/patches/54479_9480 ./testdata/crop10large/patches/55979_9480 ./testdata/crop10large/patches/54479_7980
 ```
 
+- Training options (all optional):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--n_iter` | 50 | optimization steps (the paper used 23) |
+| `--epsilon` | 0.02 / number of spots | Adam epsilon, scaled so the damping does not depend on patch size (the paper used 1e-8) |
+| `--device` | cpu | `cuda` runs the same updates with PyTorch on a GPU |
+| `--ambient` | 0 | fraction of each spot's reads modeled as patch-wide background (lateral diffusion), e.g. 0.1 |
+| `--platform_rounds` | 0 | rounds of per-gene platform correction of the scRNA-seq reference, e.g. 2 |
+| `--entropy` | 0 | weight of an entropy term: fewer but more reliable calls |
+
+- To reproduce the published results exactly: `--n_iter 23 --epsilon 1e-8`.
+- `--ambient` and `--platform_rounds` improve accuracy in simulations with diffusion or gene capture bias, but on the colon cancer test patch they relabel proliferating tumor spots against the marker genes, so they are off by default. Check marker genes before using them.
+- `benchmark_model.py` checks the model against the original implementation and `reproduce_paper.py` reruns the paper's simulation, diffusion and test-patch experiments.
+
 ### Step 5: Combine the patch results
 
 - This step combines STHD patch-wise results together. Details are in  `notebooks/s13_combine_patch.ipynb`, Or
